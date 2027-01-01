@@ -16,6 +16,7 @@ Region = Tuple[int, int, int, int]  # (x, y, width, height)
 StatusCallback = Callable[[str], None]
 OCRCallback = Callable[[OCRResult, bool], None]
 AnswerCallback = Callable[[AIResponse, OCRResult], None]
+CountdownCallback = Callable[[int], None]
 
 
 def _safe_call(callback: Optional[Callable[..., Any]], *args: Any) -> None:
@@ -35,6 +36,7 @@ class MCQWatcher:
     - `on_status(message: str)`
     - `on_ocr(result: OCRResult, is_new: bool)`
     - `on_answer(response: AIResponse, result: OCRResult)`
+    - `on_countdown(seconds_remaining: int)` (`0` = capturing, `-1` = stopped)
     """
 
     def __init__(
@@ -49,6 +51,7 @@ class MCQWatcher:
         on_status: Optional[StatusCallback] = None,
         on_ocr: Optional[OCRCallback] = None,
         on_answer: Optional[AnswerCallback] = None,
+        on_countdown: Optional[CountdownCallback] = None,
     ) -> None:
         self._lock = threading.Lock()
         self._region: Region = region
@@ -63,6 +66,7 @@ class MCQWatcher:
         self._on_status = on_status
         self._on_ocr = on_ocr
         self._on_answer = on_answer
+        self._on_countdown = on_countdown
 
         self._detector = ChangeDetector()
         self._stop_event = threading.Event()
@@ -99,6 +103,13 @@ class MCQWatcher:
         """Force the next non-empty capture to be treated as new text."""
         self._detector.reset()
 
+    def update_ocr_options(self, *, reset_hash: bool = False, **kwargs: Any) -> None:
+        """Update OCR keyword arguments (e.g., `invert_dark_mode`) thread-safely."""
+        with self._lock:
+            self._ocr_kwargs.update(kwargs)
+        if reset_hash:
+            self._detector.reset()
+
     def run_once(self) -> Optional[AIResponse]:
         """Execute a single capture -> OCR -> MD5 check -> optional AI call cycle."""
         region = self.region
@@ -109,8 +120,10 @@ class MCQWatcher:
             _safe_call(self._on_status, f"Capture failed: {exc}")
             return None
 
+        with self._lock:
+            ocr_kwargs = dict(self._ocr_kwargs)
         try:
-            result = self._ocr_fn(image, **self._ocr_kwargs)
+            result = self._ocr_fn(image, **ocr_kwargs)
         except Exception as exc:
             _safe_call(self._on_status, f"OCR failed: {exc}")
             return None
@@ -146,12 +159,17 @@ class MCQWatcher:
     def _loop(self) -> None:
         _safe_call(self._on_status, f"Watcher started (interval={self.interval}s).")
         while not self._stop_event.is_set():
+            _safe_call(self._on_countdown, 0)
             self.run_once()
-            remaining = self.interval
+            remaining = float(self.interval)
             while remaining > 0 and not self._stop_event.is_set():
+                # Clamp dynamically if the user lowers the interval mid-countdown.
+                remaining = min(remaining, float(self.interval))
+                _safe_call(self._on_countdown, max(1, int(round(remaining))))
                 step = min(1.0, remaining)
                 self._stop_event.wait(step)
                 remaining -= step
+        _safe_call(self._on_countdown, -1)
         _safe_call(self._on_status, "Watcher stopped.")
 
     def start(self) -> None:

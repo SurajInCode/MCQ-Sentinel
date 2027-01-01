@@ -21,7 +21,9 @@ def _select_with_gtk(
     import cairo
     import gi
 
+    gi.require_version("Gdk", "3.0")
     gi.require_version("Gtk", "3.0")
+    gi.require_version("GdkPixbuf", "2.0")
     from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
     pixbuf: Optional[GdkPixbuf.Pixbuf] = None
@@ -239,55 +241,99 @@ def _select_with_gtk(
     return state["region"]
 
 
-def _select_with_tk(alpha: float = 0.25) -> Optional[Region]:
+def _select_with_tk(
+    alpha: float = 0.25,
+    background_image: Optional[Image.Image] = None,
+) -> Optional[Region]:
     import tkinter as tk
 
     result: dict[str, Optional[Region]] = {"region": None}
     start_canvas: list[Optional[Tuple[int, int]]] = [None]
-    start_root: list[Optional[Tuple[int, int]]] = [None]
     rect_id: list[Optional[int]] = [None]
     label_id: list[Optional[int]] = [None]
 
-    root = tk.Tk()
+    owns_root = tk._default_root is None
+    root = tk.Tk() if owns_root else tk.Toplevel()
     root.title("Select MCQ Region")
     root.attributes("-fullscreen", True)
     root.attributes("-topmost", True)
-    try:
-        root.attributes("-alpha", alpha)
-    except tk.TclError:
-        pass
-    root.configure(background="black", cursor="crosshair")
 
-    canvas = tk.Canvas(root, bg="black", highlightthickness=0, cursor="crosshair")
-    canvas.pack(fill=tk.BOTH, expand=True)
-    canvas.create_text(
-        root.winfo_screenwidth() // 2,
-        28,
-        text="Drag to select region  •  Esc / Right-click to cancel",
-        fill="white",
-        font=("Sans", 12, "bold"),
+    photo_ref = None
+    draw_info = {"off_x": 0.0, "off_y": 0.0, "scale": 1.0, "img_w": 0, "img_h": 0}
+
+    if background_image is not None:
+        from PIL import ImageTk
+
+        rgb = background_image.convert("RGB")
+        img_w, img_h = rgb.size
+        scr_w = root.winfo_screenwidth()
+        scr_h = root.winfo_screenheight()
+        scale = min(scr_w / img_w, scr_h / img_h)
+        disp_w = max(1, int(round(img_w * scale)))
+        disp_h = max(1, int(round(img_h * scale)))
+        off_x = (scr_w - disp_w) / 2.0
+        off_y = (scr_h - disp_h) / 2.0
+        draw_info.update(
+            {"off_x": off_x, "off_y": off_y, "scale": scale, "img_w": img_w, "img_h": img_h}
+        )
+        resized = rgb.resize((disp_w, disp_h), Image.Resampling.BILINEAR)
+        photo_ref = ImageTk.PhotoImage(resized, master=root)
+        root.configure(background="black", cursor="crosshair")
+        canvas = tk.Canvas(root, bg="black", highlightthickness=0, cursor="crosshair")
+        canvas.pack(fill=tk.BOTH, expand=True)
+        canvas.create_image(int(off_x), int(off_y), anchor=tk.NW, image=photo_ref)
+    else:
+        try:
+            root.attributes("-alpha", alpha)
+        except tk.TclError:
+            pass
+        root.configure(background="black", cursor="crosshair")
+        canvas = tk.Canvas(root, bg="black", highlightthickness=0, cursor="crosshair")
+        canvas.pack(fill=tk.BOTH, expand=True)
+
+    # Instruction banner with dark backing box for readability over any screen
+    banner = "Drag to select region  •  Esc / Right-click to cancel"
+    cx = root.winfo_screenwidth() // 2
+    text_id = canvas.create_text(
+        cx, 28, text=banner, fill="white", font=("Sans", 12, "bold")
     )
+    bbox = canvas.bbox(text_id)
+    if bbox:
+        pad_box = canvas.create_rectangle(
+            bbox[0] - 12, bbox[1] - 6, bbox[2] + 12, bbox[3] + 6,
+            fill="black", outline="#00e5ff", width=1,
+        )
+        canvas.tag_lower(pad_box, text_id)
+
+    def _to_image_coords(px: float, py: float) -> Tuple[int, int]:
+        if background_image is None:
+            return int(round(px)), int(round(py))
+        ix = (px - draw_info["off_x"]) / draw_info["scale"]
+        iy = (py - draw_info["off_y"]) / draw_info["scale"]
+        ix = max(0.0, min(float(draw_info["img_w"]), ix))
+        iy = max(0.0, min(float(draw_info["img_h"]), iy))
+        return int(round(ix)), int(round(iy))
 
     def close() -> None:
         try:
-            root.quit()
+            if owns_root:
+                root.quit()
             root.destroy()
         except tk.TclError:
             pass
 
     def on_press(event: tk.Event) -> None:
         start_canvas[0] = (event.x, event.y)
-        start_root[0] = (event.x_root, event.y_root)
         if rect_id[0] is not None:
             canvas.delete(rect_id[0])
         if label_id[0] is not None:
             canvas.delete(label_id[0])
         rect_id[0] = canvas.create_rectangle(
             event.x, event.y, event.x, event.y,
-            outline="#00e5ff", width=2, fill="#00e5ff", stipple="gray25",
+            outline="#00e5ff", width=2,
         )
         label_id[0] = canvas.create_text(
-            event.x, max(14, event.y - 14),
+            event.x, max(18, event.y - 10),
             text="0 × 0", fill="#00e5ff", font=("Sans", 10, "bold"), anchor=tk.SW,
         )
 
@@ -297,19 +343,19 @@ def _select_with_tk(alpha: float = 0.25) -> Optional[Region]:
         x0, y0 = start_canvas[0]
         canvas.coords(rect_id[0], x0, y0, event.x, event.y)
         if label_id[0] is not None:
-            canvas.coords(label_id[0], min(x0, event.x), max(14, min(y0, event.y) - 6))
-            canvas.itemconfigure(
-                label_id[0],
-                text=f"{abs(event.x - x0)} × {abs(event.y - y0)}",
-            )
+            ix0, iy0 = _to_image_coords(min(x0, event.x), min(y0, event.y))
+            ix1, iy1 = _to_image_coords(max(x0, event.x), max(y0, event.y))
+            canvas.coords(label_id[0], min(x0, event.x), max(18, min(y0, event.y) - 6))
+            canvas.itemconfigure(label_id[0], text=f"{ix1 - ix0} × {iy1 - iy0}")
 
     def on_release(event: tk.Event) -> None:
-        if start_root[0] is not None:
-            x0, y0 = start_root[0]
-            left, top = min(x0, event.x_root), min(y0, event.y_root)
-            w, h = abs(event.x_root - x0), abs(event.y_root - y0)
+        if start_canvas[0] is not None:
+            x0, y0 = start_canvas[0]
+            ix0, iy0 = _to_image_coords(min(x0, event.x), min(y0, event.y))
+            ix1, iy1 = _to_image_coords(max(x0, event.x), max(y0, event.y))
+            w, h = ix1 - ix0, iy1 - iy0
             if w >= 5 and h >= 5:
-                result["region"] = (int(left), int(top), int(w), int(h))
+                result["region"] = (ix0, iy0, w, h)
         close()
 
     canvas.bind("<ButtonPress-1>", on_press)
@@ -319,7 +365,12 @@ def _select_with_tk(alpha: float = 0.25) -> Optional[Region]:
     root.bind("<ButtonPress-3>", lambda _e: close())
 
     root.focus_force()
-    root.mainloop()
+    if owns_root:
+        root.mainloop()
+    else:
+        root.grab_set()
+        root.wait_window(root)
+    _ = photo_ref  # Keep reference alive until closed
     return result["region"]
 
 
@@ -333,7 +384,14 @@ def select_region(
     selection via GTK 3 + Cairo, which displays your real screen with a spotlight
     overlay and works reliably on GNOME Wayland.
     """
+    import sys
+
     try:
         return _select_with_gtk(background_image=background_image, alpha=alpha)
-    except Exception:
-        return _select_with_tk(alpha=alpha)
+    except Exception as exc:
+        print(
+            f"[selector] GTK selector failed ({type(exc).__name__}: {exc}); "
+            "falling back to Tk selector.",
+            file=sys.stderr,
+        )
+        return _select_with_tk(alpha=alpha, background_image=background_image)

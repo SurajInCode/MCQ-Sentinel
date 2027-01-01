@@ -1,7 +1,8 @@
-# Phase 1 dependencies (Pillow & tkinter are reused from global Python)
+# System packages required on Debian/Kali Linux (install via apt):
+#   tesseract-ocr python3-tk python3-pil python3-gi gir1.2-gtk-3.0
+#   gstreamer1.0-pipewire gir1.2-gstreamer-1.0
+
 mss>=9.0.1
 pytesseract>=0.3.13
 Pillow>=10.0.0
-
-# Phase 2 dependencies
 google-genai>=1.0.0

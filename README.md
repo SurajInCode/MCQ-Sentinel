@@ -1,49 +1,121 @@
-# auto-mcq-watcher
+# MCQ-Sentinel
 
-Modular Python desktop utility for watching a selected screen region containing multiple-choice questions, extracting text with Tesseract OCR, and detecting changes via MD5 hashing. Designed for Kali Linux (GNOME) across X11 and Wayland sessions.
+A modular Python desktop watcher for Kali Linux (GNOME) that monitors any selected screen region (MCQs, browser tabs, YouTube lectures, slides, reels), extracts text via **Tesseract OCR**, skips duplicate frames using **MD5 hashing**, and queries **Google Gemini** only when new text appears.
 
-## Project Structure
+## Demo
+
+> _Add a demo screenshot or GIF here (e.g., `docs/demo.gif`)._
+>
+> `![MCQ-Sentinel Demo](docs/demo.gif)`
+
+## Features
+
+- **Cross-session screen capture:** Auto-detects X11 vs Wayland (`mss` on X11; native XDG Desktop Portal **PipeWire ScreenCast** with persistent `restore_token` on GNOME Wayland).
+- **Snapshot-first region selector:** Uses GTK 3 + Cairo to display your real frozen screen with a spotlight drag box (no black XWayland overlay), with HiDPI-safe pixel mapping and Tkinter fallback.
+- **Tesseract OCR + smart deduplication:** Grayscale preprocessing, optional **Dark Mode OCR** inversion, 2× LANCZOS upscaling, `--psm 6`, and whitespace-normalized MD5 change detection.
+- **Gemini AI integration:** Official `google-genai` SDK reading `GEMINI_API_KEY` from `.env` or environment, defaulting to `gemini-2.5-flash` with graceful error handling for missing keys, rate limits, and network issues.
+- **Desktop dashboard:** Thread-safe Tkinter UI with live status bar, adjustable refresh interval, Dark Mode OCR toggle, scrollable OCR text pane, and highlighted AI answer pane.
+
+## Project Architecture
 
 ```text
-.
-├── config.py              # Defaults, env var placeholders, OCR config
+MCQ-Sentinel/
+├── main.py                # Single entry point launching the desktop dashboard
+├── config.py              # .env loader, defaults, OCR, capture & Gemini config
 ├── capture/
 │   ├── __init__.py
-│   ├── selector.py        # Transparent drag-to-select Tkinter overlay
-│   └── screen.py          # Auto X11/Wayland screenshot capture with fallbacks
+│   ├── portal.py          # XDG Desktop Portal PipeWire ScreenCast & Screenshot
+│   ├── screen.py          # Auto X11/Wayland capture with black-frame guard
+│   └── selector.py        # GTK 3 + Cairo snapshot-first selector (+ Tk fallback)
 ├── core/
 │   ├── __init__.py
-│   └── ocr.py             # Grayscale, optional invert, upscale, Tesseract --psm 6, MD5 hash
+│   ├── ocr.py             # Preprocessing, Tesseract --psm 6, MD5 ChangeDetector
+│   ├── ai_client.py       # Official google-genai client & graceful error handling
+│   └── watcher.py         # Background polling thread with UI callback hooks
+├── ui/
+│   ├── __init__.py
+│   └── dashboard.py       # Thread-safe Tkinter dashboard (root.after)
 ├── tests/
-│   └── test_phase1.py     # Interactive CLI verification for Phase 1
+│   ├── test_phase1.py     # Interactive capture + OCR + MD5 unchanged test
+│   └── test_phase2.py     # AI error handling, watcher gating, live Gemini test
 ├── .env.example
 ├── .gitignore
-└── requirements.txt
+├── requirements.txt
+└── LICENSE
 ```
 
 ## Setup (Kali Linux / GNOME)
 
-1. Ensure system dependencies are installed:
-   ```bash
-   sudo apt update && sudo apt install -y tesseract-ocr python3-tk python3-pil gnome-screenshot
-   ```
-2. Create and activate the `MCQven` virtual environment (reusing global packages like Pillow and Tkinter):
-   ```bash
-   python3 -m venv --system-site-packages MCQven
-   source MCQven/bin/activate
-   pip install -r requirements.txt
-   ```
-3. (Optional) Copy `.env.example` to `.env` and fill in `GEMINI_API_KEY` when moving to later phases.
-
-## Phase 1 Verification
+### 1. Install system dependencies
 
 ```bash
-MCQven/bin/python tests/test_phase1.py
+sudo apt update && sudo apt install -y \
+  tesseract-ocr \
+  python3-tk \
+  python3-pil \
+  python3-gi \
+  gir1.2-gtk-3.0 \
+  gir1.2-gstreamer-1.0 \
+  gstreamer1.0-pipewire \
+  gnome-screenshot
 ```
 
-1. Drag to select an MCQ region on screen (press `Esc` or right-click to cancel).
-2. Confirm the extracted text and MD5 hash are printed for Capture 1.
-3. Keep the screen unchanged and confirm Capture 2 is flagged as `unchanged`.
+### 2. Create the virtual environment & install Python packages
+
+Reuse global packages (Pillow, Tkinter, PyGObject, GStreamer) with `--system-site-packages`:
+
+```bash
+python3 -m venv --system-site-packages MCQven
+source MCQven/bin/activate
+pip install -r requirements.txt
+```
+
+### 3. Configure your Gemini API key
+
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+Edit `.env` and set your key:
+
+```env
+GEMINI_API_KEY=your_key_here
+GEMINI_MODEL=gemini-2.5-flash
+```
+
+> **Security:** `.env` is excluded in `.gitignore`. Never commit real API keys.
+
+## X11 vs Wayland Notes (Kali / GNOME)
+
+| Session | Primary Backend | Notes |
+| :--- | :--- | :--- |
+| **X11** | `mss` | Fast direct screen grab; falls back to Portal / `gnome-screenshot` / `grim`. |
+| **Wayland (GNOME 41–51+)** | `portal-screencast` | `grim` lacks `wlr-screencopy` support on Mutter, `gnome-screenshot` cannot use the restricted shell interface on modern GNOME, and `mss` returns black frames under XWayland. MCQ-Sentinel uses the standard **XDG Desktop Portal ScreenCast + PipeWire** API instead. On first run, pick your monitor in GNOME's native **Share Screen** dialog; a `restore_token` is cached at `~/.config/auto-mcq-watcher/screencast_token` for future runs. |
+
+**Note on DRM video:** Hardware/DRM-protected streams (e.g., Netflix/Prime) intentionally render black in OS screenshot tools. Regular browsers, PDFs, YouTube, slides, and MCQ platforms capture normally.
+
+## Usage
+
+### Launch the Desktop Dashboard
+
+```bash
+MCQven/bin/python main.py
+```
+
+1. Click **1. Select Screen Region** and drag a box over the question or text area (press `Esc` or right-click to cancel).
+2. Adjust **Interval (s)** (default `30`s) or toggle **Dark Mode OCR** for light text on dark backgrounds.
+3. Click **2. Start Auto-Monitor**. New text triggers a Gemini lookup and updates both scrollable panes automatically.
+
+### Run Verification Tests
+
+```bash
+# Phase 1: Capture + OCR + MD5 unchanged check (interactive)
+MCQven/bin/python tests/test_phase1.py
+
+# Phase 2: Missing-key error handling, MD5 gating, and live Gemini call
+MCQven/bin/python tests/test_phase2.py
+```
 
 ## License
 

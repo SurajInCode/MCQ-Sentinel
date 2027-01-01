@@ -75,8 +75,12 @@ REFRESH_INTERVAL_SECONDS: int = _get_int("MCQ_REFRESH_INTERVAL", 30)
 TESSERACT_CMD: str = os.getenv("TESSERACT_CMD", "")
 OCR_LANG: str = os.getenv("OCR_LANG", "eng")
 OCR_PSM: int = _get_int("OCR_PSM", 6)
+OCR_DPI: int = _get_int("OCR_DPI", 300)
 OCR_DARK_MODE_INVERT: bool = _get_bool("OCR_DARK_MODE_INVERT", False)
+OCR_AUTO_DARK_MODE: bool = _get_bool("OCR_AUTO_DARK_MODE", True)
 OCR_UPSCALE_FACTOR: float = _get_float("OCR_UPSCALE_FACTOR", 2.0)
+OCR_BORDER_PADDING: int = _get_int("OCR_BORDER_PADDING", 24)
+OCR_DEBUG_SAVE: bool = _get_bool("OCR_DEBUG_SAVE", False)
 
 # --- Capture settings ---
 # Optional override: "x11", "wayland", or "" for auto-detection.

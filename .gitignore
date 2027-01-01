@@ -1,3 +1,7 @@
+# Secrets & local environment
+.env
+.env.local
+
 # Virtual environments
 MCQven/
 .venv/
@@ -6,18 +10,20 @@ venv/
 # Python bytecode & caches
 __pycache__/
 *.py[cod]
+*.pyc
 *$py.class
 .pytest_cache/
 
-# Environment & secrets
-.env
-.env.local
+# Temporary screenshots & captures
+*.tmp
+captures/
+tmp_*.png
+temp_*.png
+debug_*.png
+test_*.png
+screenshot_*.png
 
 # IDE / OS metadata
 .vscode/
 .idea/
 .DS_Store
-
-# Temporary captures
-*.tmp
-captures/

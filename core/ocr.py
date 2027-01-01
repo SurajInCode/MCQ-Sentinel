@@ -21,32 +21,84 @@ class OCRResult:
     preprocessed_size: Tuple[int, int]
 
 
+def _median_luminance(gray: Image.Image) -> float:
+    """Estimate background luminance using the grayscale histogram median."""
+    hist = gray.histogram()
+    total = gray.width * gray.height
+    if total <= 0:
+        return 255.0
+    half = total // 2
+    cumulative = 0
+    for level, count in enumerate(hist):
+        cumulative += count
+        if cumulative >= half:
+            return float(level)
+    return 255.0
+
+
+def _choose_upscale_factor(height: int, requested: float) -> float:
+    """Pick an effective upscale factor suited for digital screen text."""
+    if requested <= 1.0:
+        return 1.0
+    # Very small single-line / compact crops benefit from stronger upscaling.
+    if height < 80:
+        return max(requested, 3.0)
+    # Already-tall regions (e.g., large headings or zoomed text) lose accuracy if blown up too far.
+    if height >= 600:
+        return min(requested, 1.5)
+    return requested
+
+
 def preprocess_image(
     image: Image.Image,
     *,
     invert_dark_mode: Optional[bool] = None,
+    auto_invert: Optional[bool] = None,
     upscale_factor: Optional[float] = None,
+    border_padding: Optional[int] = None,
 ) -> Image.Image:
-    """Convert image to grayscale, optionally invert for dark mode, and upscale."""
-    invert = (
+    """Normalize polarity, boost contrast, upscale smartly, and pad for Tesseract."""
+    force_invert = (
         config.OCR_DARK_MODE_INVERT
         if invert_dark_mode is None
-        else invert_dark_mode
+        else bool(invert_dark_mode)
     )
-    scale = (
+    use_auto_invert = (
+        (config.OCR_AUTO_DARK_MODE and not force_invert)
+        if auto_invert is None
+        else bool(auto_invert)
+    )
+    requested_scale = (
         config.OCR_UPSCALE_FACTOR
         if upscale_factor is None
-        else upscale_factor
+        else float(upscale_factor)
+    )
+    padding = (
+        config.OCR_BORDER_PADDING
+        if border_padding is None
+        else max(0, int(border_padding))
     )
 
     processed = image.convert("L")
-    if invert:
+
+    # Ensure dark text on light background for Tesseract 5 LSTM accuracy.
+    if force_invert:
+        processed = ImageOps.invert(processed)
+    elif use_auto_invert and _median_luminance(processed) < 120.0:
         processed = ImageOps.invert(processed)
 
-    if scale and scale > 1.0:
+    # Stretch subtle gray-on-white / slate contrast without clipping real text.
+    processed = ImageOps.autocontrast(processed, cutoff=0.5)
+
+    scale = _choose_upscale_factor(processed.height, requested_scale)
+    if scale > 1.0:
         new_w = max(1, int(round(processed.width * scale)))
         new_h = max(1, int(round(processed.height * scale)))
         processed = processed.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    # Add a white quiet zone so characters near crop edges are not clipped.
+    if padding > 0:
+        processed = ImageOps.expand(processed, border=padding, fill=255)
 
     return processed
 
@@ -56,6 +108,21 @@ def _normalize_extracted_text(text: str) -> str:
     lines = [line.rstrip() for line in text.splitlines()]
     cleaned = "\n".join(lines).strip()
     return re.sub(r"\n{3,}", "\n\n", cleaned)
+
+
+def _tesseract_config(psm: int, dpi: Optional[int] = None) -> str:
+    target_dpi = config.OCR_DPI if dpi is None else int(dpi)
+    return f"--oem 3 --psm {psm} --dpi {target_dpi} -c preserve_interword_spaces=1"
+
+
+def _maybe_save_debug_images(raw: Image.Image, processed: Image.Image) -> None:
+    if not config.OCR_DEBUG_SAVE:
+        return
+    try:
+        raw.save(config.BASE_DIR / "debug_ocr_raw.png")
+        processed.save(config.BASE_DIR / "debug_ocr_processed.png")
+    except OSError:
+        pass
 
 
 def compute_text_hash(text: str) -> str:
@@ -70,9 +137,10 @@ def extract_text(
     psm: Optional[int] = None,
     lang: Optional[str] = None,
     invert_dark_mode: Optional[bool] = None,
+    auto_invert: Optional[bool] = None,
     upscale_factor: Optional[float] = None,
 ) -> str:
-    """Preprocess `image` and extract text with Tesseract (`--psm 6` by default)."""
+    """Preprocess `image` and extract text with Tesseract (`--oem 3 --psm 6 --dpi 300`)."""
     import pytesseract
 
     if config.TESSERACT_CMD:
@@ -84,12 +152,14 @@ def extract_text(
     processed = preprocess_image(
         image,
         invert_dark_mode=invert_dark_mode,
+        auto_invert=auto_invert,
         upscale_factor=upscale_factor,
     )
+    _maybe_save_debug_images(image, processed)
     raw = pytesseract.image_to_string(
         processed,
         lang=target_lang,
-        config=f"--psm {target_psm}",
+        config=_tesseract_config(target_psm),
     )
     return _normalize_extracted_text(raw)
 
@@ -100,14 +170,18 @@ def extract_mcq_text(
     psm: Optional[int] = None,
     lang: Optional[str] = None,
     invert_dark_mode: Optional[bool] = None,
+    auto_invert: Optional[bool] = None,
     upscale_factor: Optional[float] = None,
 ) -> OCRResult:
     """Run preprocessing, OCR, and MD5 hashing in one call."""
     processed = preprocess_image(
         image,
         invert_dark_mode=invert_dark_mode,
+        auto_invert=auto_invert,
         upscale_factor=upscale_factor,
     )
+    _maybe_save_debug_images(image, processed)
+
     import pytesseract
 
     if config.TESSERACT_CMD:
@@ -118,7 +192,7 @@ def extract_mcq_text(
     raw = pytesseract.image_to_string(
         processed,
         lang=target_lang,
-        config=f"--psm {target_psm}",
+        config=_tesseract_config(target_psm),
     )
     text = _normalize_extracted_text(raw)
     return OCRResult(
