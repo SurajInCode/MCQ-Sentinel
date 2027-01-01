@@ -4,16 +4,17 @@ A modular Python desktop watcher for Kali Linux (GNOME) that monitors any select
 
 ## Demo
 
-> _Add a demo screenshot or GIF here (e.g., `docs/demo.gif`)._
->
-> `![MCQ-Sentinel Demo](docs/demo.gif)`
+![MCQ-Sentinel Demo](docs/demo.png)
+
+> Place your screenshot at `docs/demo.png` (or update the path above if you use a `.gif`).
 
 ## Features
 
 - **Cross-session screen capture:** Auto-detects X11 vs Wayland (`mss` on X11; native XDG Desktop Portal **PipeWire ScreenCast** with persistent `restore_token` on GNOME Wayland).
 - **Snapshot-first region selector:** Uses GTK 3 + Cairo to display your real frozen screen with a spotlight drag box (no black XWayland overlay), with HiDPI-safe pixel mapping and Tkinter fallback.
 - **Tesseract OCR + smart gating:** Auto dark-mode detection, contrast stretch, 24px quiet border, smart upscaling, `--oem 3 --psm 6 --dpi 300`, pre-OCR thumbnail hash (skips Tesseract on unchanged screens), and fuzzy text similarity gating (avoids duplicate AI calls on minor OCR jitter).
-- **Gemini AI + manual Vision trigger:** Official `google-genai` SDK reading `GEMINI_API_KEY` from `.env`, with `MCQ` / `Explain` / `Summarize` mode presets, live model switcher ranked by answer accuracy (`gemini-4-helium`, `gemini-helium`, `gemini-3.8-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`), automatic retry on transient `429`/timeout errors, and a **manual `Send Image (Vision)` button** so direct image tokens are only spent when you click it.
+- **Gemini AI + manual Vision trigger:** Official `google-genai` SDK reading `GEMINI_API_KEY` from `.env`, with `MCQ` / `Explain` / `Summarize` mode presets, live model switcher ranked by answer accuracy (`gemini-4-helium`, `gemini-helium`, `gemini-3.8-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`), automatic 35s fallback to `gemini-3.5-flash-lite`, and a **manual `Send Image (Vision)` button** so direct image tokens are only spent when you click it.
+- **`Casual` vs `Important` double-verification:** Switch the `Profile` dropdown to **`Important`** for manual-only dual verification — sends the cropped image to Gemini Vision, blindly cross-checks the transcribed question with **Groq** (`GROQ_API_KEY`), and automatically calls a higher tie-breaker model (`TIEBREAKER_MODEL`, default `gemini-4-helium`) if they disagree.
 - **Desktop dashboard:** Thread-safe Tkinter UI with live countdown timer, `Capture Now` button, remembered last region, preview thumbnail with blank/low-contrast warnings, API key & call counter indicators, Dark Mode OCR toggle, and an always-on-top **Compact** mini answer overlay.
 
 ## Project Architecture

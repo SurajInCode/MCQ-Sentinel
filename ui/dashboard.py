@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -14,6 +15,7 @@ from capture import (
     CaptureError,
     Region,
     capture_full_screen,
+    capture_region,
     close_capture_session,
     detect_session_type,
     get_last_backend_used,
@@ -23,9 +25,13 @@ from core import (
     AIResponse,
     DEFAULT_MODE,
     GeminiMCQClient,
+    GroqVerifierClient,
+    ImportantVerifier,
     MCQWatcher,
     OCRResult,
     PROMPT_PRESETS,
+    VerificationResult,
+    inspect_crop_quality,
     load_last_region,
     save_last_region,
 )
@@ -54,6 +60,12 @@ def _classify_status(message: str) -> tuple[str, str]:
     lower = message.lower()
     if "watcher stopped" in lower:
         return "Stopped", RED
+    if "important 3/3" in lower or "tie-breaker" in lower:
+        return "Tie-Breaker", AMBER
+    if "important 2/3" in lower or "blind check" in lower:
+        return "Verifying (Groq)", AMBER
+    if "important 1/3" in lower:
+        return "Asking AI (Vision)", AMBER
     if "sending image directly" in lower:
         return "Asking AI (Vision)", AMBER
     if "querying" in lower:
@@ -86,15 +98,20 @@ class MCQDashboard:
         self._session_type = detect_session_type()
         self._closing = False
         self._ai_client = GeminiMCQClient()
+        self._groq_client = GroqVerifierClient()
+        self._verifier = ImportantVerifier(self._ai_client, self._groq_client)
+        self._verifying = False
         self._watcher: Optional[MCQWatcher] = None
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
         self._overlay: Optional[tk.Toplevel] = None
+        self._overlay_capture_btn: Optional[tk.Button] = None
         self._overlay_answer_var = tk.StringVar(value="Waiting for answer…")
         self._overlay_status_var = tk.StringVar(value="Waiting")
 
         saved_region = load_last_region()
         self._region: Optional[Region] = saved_region
 
+        self._profile_var = tk.StringVar(value="Casual")
         self._interval_var = tk.StringVar(value=str(config.REFRESH_INTERVAL_SECONDS))
         self._mode_var = tk.StringVar(value=DEFAULT_MODE)
         model_choices = list(config.GEMINI_MODELS)
@@ -199,6 +216,15 @@ class MCQDashboard:
             font=("Sans", 9, "bold"),
         )
         self._key_lbl.pack(side=tk.LEFT, padx=(12, 0))
+
+        self._groq_key_lbl = tk.Label(
+            header,
+            text="● Groq",
+            bg=BG_WINDOW,
+            fg=FG_MUTED,
+            font=("Sans", 9, "bold"),
+        )
+        self._groq_key_lbl.pack(side=tk.LEFT, padx=(10, 0))
 
         tk.Label(
             header,
@@ -315,8 +341,22 @@ class MCQDashboard:
         row2 = tk.Frame(controls, bg=BG_PANEL, pady=8)
         row2.pack(fill=tk.X, pady=(6, 0))
 
-        tk.Label(row2, text="Interval (s):", bg=BG_PANEL, fg=FG_MUTED, font=("Sans", 9)).pack(
+        tk.Label(row2, text="Profile:", bg=BG_PANEL, fg=FG_MUTED, font=("Sans", 9)).pack(
             side=tk.LEFT, padx=(0, 6)
+        )
+        self._profile_combo = ttk.Combobox(
+            row2,
+            textvariable=self._profile_var,
+            values=["Casual", "Important"],
+            state="readonly",
+            width=10,
+            style="Dark.TCombobox",
+        )
+        self._profile_combo.pack(side=tk.LEFT)
+        self._profile_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_profile_changed())
+
+        tk.Label(row2, text="Interval (s):", bg=BG_PANEL, fg=FG_MUTED, font=("Sans", 9)).pack(
+            side=tk.LEFT, padx=(12, 6)
         )
         self._interval_spin = tk.Spinbox(
             row2,
@@ -439,6 +479,8 @@ class MCQDashboard:
         )
         self._ai_text = ai_pane["text"]
         self._ai_text.tag_configure("answer_line", foreground=GREEN, font=("Sans", 12, "bold"))
+        self._ai_text.tag_configure("tiebreak_line", foreground=ACCENT, font=("Sans", 12, "bold"))
+        self._ai_text.tag_configure("warn_line", foreground=AMBER, font=("Sans", 12, "bold"))
         self._ai_text.tag_configure("body", foreground=FG_PRIMARY, font=("Sans", 11))
         self._ai_text.tag_configure("error", foreground=RED, font=("Sans", 10, "bold"))
         paned.add(ai_pane["frame"], weight=1)
@@ -521,11 +563,18 @@ class MCQDashboard:
         scrollbar.configure(command=text_widget.yview)
         return {"frame": outer, "text": text_widget}
 
+    def _total_calls(self) -> int:
+        return self._ai_client.call_count + self._groq_client.call_count
+
     def _refresh_key_indicator(self) -> None:
         if self._ai_client.has_api_key():
-            self._key_lbl.configure(text="● Key OK", fg=GREEN)
+            self._key_lbl.configure(text="● Gemini OK", fg=GREEN)
         else:
-            self._key_lbl.configure(text="● No Key", fg=RED)
+            self._key_lbl.configure(text="● No Gemini", fg=RED)
+        if self._groq_client.has_api_key():
+            self._groq_key_lbl.configure(text="● Groq OK", fg=GREEN)
+        else:
+            self._groq_key_lbl.configure(text="● No Groq", fg=FG_MUTED)
 
     def _ensure_watcher(self) -> Optional[MCQWatcher]:
         if self._region is None:
@@ -556,6 +605,7 @@ class MCQDashboard:
         *,
         is_error: bool = False,
         is_ai: bool = False,
+        header_tag: str = "answer_line",
     ) -> None:
         widget.configure(state=tk.NORMAL)
         widget.delete("1.0", tk.END)
@@ -564,7 +614,7 @@ class MCQDashboard:
                 widget.insert(tk.END, content, "error")
             else:
                 lines = content.splitlines()
-                widget.insert(tk.END, lines[0], "answer_line")
+                widget.insert(tk.END, lines[0], header_tag)
                 if len(lines) > 1:
                     widget.insert(tk.END, "\n\n" + "\n".join(lines[1:]).lstrip("\n"), "body")
         else:
@@ -642,9 +692,10 @@ class MCQDashboard:
 
         btns = tk.Frame(overlay, bg=BG_PANEL, padx=8, pady=4)
         btns.pack(fill=tk.X)
-        tk.Button(
+        cap_btn_text = "Verify" if self._profile_var.get() == "Important" else "Capture"
+        self._overlay_capture_btn = tk.Button(
             btns,
-            text="Capture",
+            text=cap_btn_text,
             command=self._on_capture_now,
             bg="#0f766e",
             fg="white",
@@ -652,7 +703,8 @@ class MCQDashboard:
             padx=8,
             pady=3,
             font=("Sans", 8, "bold"),
-        ).pack(side=tk.LEFT)
+        )
+        self._overlay_capture_btn.pack(side=tk.LEFT)
         tk.Button(
             btns,
             text="Vision",
@@ -687,6 +739,7 @@ class MCQDashboard:
             except tk.TclError:
                 pass
             self._overlay = None
+        self._overlay_capture_btn = None
         self._compact_btn.configure(text="Compact")
         if not self._closing:
             self.root.deiconify()
@@ -741,7 +794,37 @@ class MCQDashboard:
             f"Region saved: {w}×{h} at ({x}, {y}){backend_info}. Ready to monitor.",
         )
 
+    def _on_profile_changed(self) -> None:
+        profile = self._profile_var.get()
+        if profile == "Important":
+            if self._watcher is not None and self._watcher.is_running:
+                self._watcher.stop()
+                self._update_toggle_button(False)
+            self._toggle_btn.configure(state=tk.DISABLED, bg="#4b5563")
+            self._capture_now_btn.configure(text="Verify (Vision + Groq)", bg="#b45309", activebackground="#d97706")
+            if self._overlay_capture_btn is not None:
+                self._overlay_capture_btn.configure(text="Verify")
+            self._set_status(
+                "Waiting",
+                AMBER,
+                "Important mode active (manual only). Click 'Verify (Vision + Groq)' — auto-monitor paused.",
+            )
+        else:
+            self._toggle_btn.configure(state=tk.NORMAL, bg=BTN_BG)
+            self._capture_now_btn.configure(text="Capture Now", bg="#0f766e", activebackground="#0d9488")
+            if self._overlay_capture_btn is not None:
+                self._overlay_capture_btn.configure(text="Capture")
+            self._set_status("Waiting", FG_MUTED, "Casual mode active (OCR + Gemini).")
+
     def _on_toggle_monitor(self) -> None:
+        if self._profile_var.get() == "Important":
+            messagebox.showinfo(
+                "Manual Mode in Important Profile",
+                "Important mode runs only when you click 'Verify (Vision + Groq)' to protect API credits.",
+                parent=self.root,
+            )
+            return
+
         if self._watcher is not None and self._watcher.is_running:
             self._watcher.stop()
             self._update_toggle_button(False)
@@ -766,7 +849,93 @@ class MCQDashboard:
         watcher.start()
         self._update_toggle_button(True)
 
+    def _run_important_verification(self) -> None:
+        if self._region is None:
+            messagebox.showinfo(
+                "Select Region First",
+                "Click '1. Select Screen Region' first before verifying.",
+                parent=self.root,
+            )
+            return
+        if self._verifying:
+            return
+        self._verifying = True
+        self._capture_now_btn.configure(state=tk.DISABLED)
+        region = self._region
+
+        def worker() -> None:
+            try:
+                self._handle_status_threadsafe(f"Capturing region {region} for Important verification...")
+                image = capture_region(region)
+                warning = inspect_crop_quality(image)
+                self._handle_preview_threadsafe(image, warning)
+                result = self._verifier.verify_image(
+                    image,
+                    on_step=self._handle_status_threadsafe,
+                )
+                self._handle_verification_threadsafe(result)
+            except Exception as exc:
+                self._handle_status_threadsafe(f"Verification failed: {exc}")
+                self._post_ui(
+                    lambda: self._set_text(
+                        self._ai_text,
+                        f"Verification failed: {exc}",
+                        is_ai=True,
+                        is_error=True,
+                    )
+                )
+            finally:
+                def finish() -> None:
+                    self._verifying = False
+                    self._stop_ai_elapsed_timer()
+                    if not self._closing:
+                        self._capture_now_btn.configure(state=tk.NORMAL)
+                        self._calls_var.set(f"Calls: {self._total_calls()}")
+                        self._refresh_key_indicator()
+
+                self._post_ui(finish)
+
+        threading.Thread(target=worker, name="MCQImportantVerify", daemon=True).start()
+
+    def _handle_verification_threadsafe(self, result: VerificationResult) -> None:
+        def apply() -> None:
+            if self._closing:
+                return
+            self._calls_var.set(f"Calls: {self._total_calls()}")
+            self._refresh_key_indicator()
+
+            if result.question_text:
+                self._ocr_meta_var.set("Source: Gemini Vision transcription")
+                self._set_text(self._ocr_text, result.question_text)
+
+            models_used = result.gemini_response.model
+            if result.groq_response is not None and result.groq_response.ok:
+                models_used += f" + {result.groq_response.model}"
+            if result.tiebreaker_used and result.tiebreaker_response is not None:
+                models_used += f" + {result.tiebreaker_response.model}"
+            self._ai_meta_var.set(f"{models_used} · {result.total_seconds:.1f}s")
+
+            if result.status == "verified":
+                self._set_text(self._ai_text, result.final_answer, is_ai=True, header_tag="answer_line")
+                self._set_status("Verified", GREEN, f"{result.summary_badge} ({result.total_seconds:.1f}s)")
+            elif result.status == "tiebreak_resolved":
+                self._set_text(self._ai_text, result.final_answer, is_ai=True, header_tag="tiebreak_line")
+                self._set_status("Tie-Breaker", ACCENT, f"{result.summary_badge} ({result.total_seconds:.1f}s)")
+            elif result.status in {"disagreement", "single_model"}:
+                self._set_text(self._ai_text, result.final_answer, is_ai=True, header_tag="warn_line")
+                self._set_status("Review Needed", AMBER, f"{result.summary_badge} ({result.total_seconds:.1f}s)")
+            else:
+                self._set_text(self._ai_text, result.final_answer, is_ai=True, is_error=True)
+                self._set_status("Error", RED, result.final_answer)
+
+            self._overlay_answer_var.set(result.overlay_text)
+
+        self._post_ui(apply)
+
     def _on_capture_now(self) -> None:
+        if self._profile_var.get() == "Important":
+            self._run_important_verification()
+            return
         watcher = self._ensure_watcher()
         if watcher is None:
             messagebox.showinfo(
@@ -881,10 +1050,13 @@ class MCQDashboard:
             backend = get_last_backend_used()
             detail = f"{message}  [{backend}]" if backend and "captur" in lower else message
             self._set_status(badge, color, detail)
-            self._calls_var.set(f"Calls: {self._ai_client.call_count}")
+            self._calls_var.set(f"Calls: {self._total_calls()}")
             self._refresh_key_indicator()
-            if badge in {"Asking AI", "Asking AI (Vision)"}:
-                self._start_ai_elapsed_timer()
+            if badge in {"Asking AI", "Asking AI (Vision)", "Verifying (Groq)", "Tie-Breaker"}:
+                if self._ai_wait_started_at is None:
+                    self._start_ai_elapsed_timer()
+                else:
+                    self._ai_meta_var.set(f"{badge}…")
             elif "answer received" in lower or "ai error:" in lower or "watcher stopped" in lower:
                 self._stop_ai_elapsed_timer()
             if "watcher stopped" in lower:
@@ -932,7 +1104,7 @@ class MCQDashboard:
             src_tag = "Vision" if response.used_vision else "OCR"
             fb_tag = " · fallback" if response.fallback_used else ""
             self._ai_meta_var.set(f"Model: {response.model}{fb_tag} · {response.mode} · {src_tag}")
-            self._calls_var.set(f"Calls: {self._ai_client.call_count}")
+            self._calls_var.set(f"Calls: {self._total_calls()}")
             if response.ok:
                 self._set_text(self._ai_text, response.answer, is_ai=True, is_error=False)
                 first_line = response.answer.splitlines()[0] if response.answer else ""

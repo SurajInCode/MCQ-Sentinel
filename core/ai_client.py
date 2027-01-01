@@ -36,6 +36,19 @@ PROMPT_PRESETS: Dict[str, str] = {
     ),
 }
 
+STRUCTURED_VISION_PROMPT = (
+    "You are a precise multiple-choice question reader and solver. "
+    "Read the question and ALL options accurately from the screenshot (pay close attention "
+    "to minus signs, powers, fractions, symbols, and option numbers/letters).\n"
+    "Respond ONLY with valid JSON (no markdown fences, no extra text) using this exact schema:\n"
+    "{\n"
+    '  "question": "exact transcribed question followed by each option on its own line",\n'
+    '  "option": "single option label only, e.g. A, B, C, D or 1, 2, 3, 4",\n'
+    '  "answer_line": "Answer: <option>) <option text>",\n'
+    '  "explanation": "brief 1-2 sentence explanation"\n'
+    "}"
+)
+
 DEFAULT_MODE = "MCQ"
 
 
@@ -268,9 +281,12 @@ class GeminiMCQClient:
         *,
         mode: str,
         used_vision: bool,
+        system_override: Optional[str] = None,
+        model_override: Optional[str] = None,
+        timeout_override: Optional[int] = None,
     ) -> AIResponse:
         target_mode = mode if mode in PROMPT_PRESETS else DEFAULT_MODE
-        system_instruction = PROMPT_PRESETS[target_mode]
+        system_instruction = system_override or PROMPT_PRESETS[target_mode]
 
         api_key = self._resolve_api_key()
         if not api_key:
@@ -278,23 +294,26 @@ class GeminiMCQClient:
                 ok=False,
                 answer="",
                 error="GEMINI_API_KEY is not set. Export it in your environment or .env file.",
-                model=self.model,
+                model=model_override or self.model,
                 used_vision=used_vision,
                 mode=target_mode,
             )
 
-        primary_model = self.model
+        primary_model = (model_override or self.model).strip() or self.model
         has_distinct_fallback = bool(
             self.fallback_model and self.fallback_model != primary_model
         )
 
         # Primary attempt: capped strictly at fallback_timeout_seconds (default 35s)
         # when a fast fallback model is configured so we switch instead of stalling.
-        primary_timeout = (
-            self.fallback_timeout_seconds
-            if has_distinct_fallback
-            else self.timeout_seconds
-        )
+        if timeout_override is not None:
+            primary_timeout = max(1, int(timeout_override))
+        else:
+            primary_timeout = (
+                self.fallback_timeout_seconds
+                if has_distinct_fallback
+                else self.timeout_seconds
+            )
         max_primary_attempts = 1 if has_distinct_fallback else (self.max_retries + 1)
 
         last_exc: Optional[Exception] = None
@@ -369,7 +388,14 @@ class GeminiMCQClient:
         prompt = f"Extracted screen text:\n\n{cleaned_text}"
         return self._invoke(prompt, mode=mode, used_vision=False)
 
-    def solve_image(self, image: Image.Image, *, mode: str = DEFAULT_MODE) -> AIResponse:
+    def solve_image(
+        self,
+        image: Image.Image,
+        *,
+        mode: str = DEFAULT_MODE,
+        model_override: Optional[str] = None,
+        timeout_override: Optional[int] = None,
+    ) -> AIResponse:
         """Send a cropped screen image directly to Gemini Vision (manual trigger only)."""
         from google.genai import types
 
@@ -378,7 +404,37 @@ class GeminiMCQClient:
             types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
             "Read all relevant text directly from this screenshot and respond following your instructions.",
         ]
-        return self._invoke(contents, mode=mode, used_vision=True)
+        return self._invoke(
+            contents,
+            mode=mode,
+            used_vision=True,
+            model_override=model_override,
+            timeout_override=timeout_override,
+        )
+
+    def solve_image_structured(
+        self,
+        image: Image.Image,
+        *,
+        model_override: Optional[str] = None,
+        timeout_override: Optional[int] = None,
+    ) -> AIResponse:
+        """Read the exact MCQ + answer from an image as structured JSON for verification."""
+        from google.genai import types
+
+        png_bytes = _encode_image_png(image)
+        contents = [
+            types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
+            "Transcribe the exact question with all options and solve it. Return JSON only.",
+        ]
+        return self._invoke(
+            contents,
+            mode="MCQ",
+            used_vision=True,
+            system_override=STRUCTURED_VISION_PROMPT,
+            model_override=model_override,
+            timeout_override=timeout_override,
+        )
 
 
 def ask_gemini_mcq(

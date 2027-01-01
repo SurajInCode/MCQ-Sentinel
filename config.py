@@ -88,6 +88,13 @@ GEMINI_MAX_RETRIES: int = max(0, _get_int("GEMINI_MAX_RETRIES", 1))
 GEMINI_RETRY_BACKOFF_SECONDS: float = max(0.2, _get_float("GEMINI_RETRY_BACKOFF_SECONDS", 1.5))
 REFRESH_INTERVAL_SECONDS: int = _get_int("MCQ_REFRESH_INTERVAL", 30)
 
+# --- Groq / Important-mode verification settings ---
+GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+GROQ_TIMEOUT_SECONDS: int = max(5, _get_int("GROQ_TIMEOUT_SECONDS", 20))
+TIEBREAKER_MODEL: str = os.getenv("TIEBREAKER_MODEL", "gemini-4-helium").strip() or "gemini-4-helium"
+TIEBREAKER_TIMEOUT_SECONDS: int = max(10, _get_int("TIEBREAKER_TIMEOUT_SECONDS", 45))
+
 # --- Tesseract / OCR settings ---
 TESSERACT_CMD: str = os.getenv("TESSERACT_CMD", "")
 OCR_LANG: str = os.getenv("OCR_LANG", "eng")

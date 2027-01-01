@@ -23,6 +23,9 @@ debug_*.png
 test_*.png
 screenshot_*.png
 
+# Local presentation notes
+videopresentation.md
+
 # IDE / OS metadata
 .vscode/
 .idea/
