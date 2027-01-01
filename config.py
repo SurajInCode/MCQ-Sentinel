@@ -51,6 +51,10 @@ OCR_UPSCALE_FACTOR: float = _get_float("OCR_UPSCALE_FACTOR", 2.0)
 # Optional override: "x11", "wayland", or "" for auto-detection.
 CAPTURE_BACKEND_OVERRIDE: str = os.getenv("CAPTURE_BACKEND", "").strip().lower()
 CAPTURE_TIMEOUT_SECONDS: int = _get_int("CAPTURE_TIMEOUT_SECONDS", 15)
+SCREENCAST_TOKEN_PATH: str = os.getenv(
+    "SCREENCAST_TOKEN_PATH",
+    os.path.expanduser("~/.config/auto-mcq-watcher/screencast_token"),
+)
 
 
 @dataclass(frozen=True)
