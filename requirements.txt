@@ -1,0 +1,7 @@
+# Phase 1 dependencies (Pillow & tkinter are reused from global Python)
+mss>=9.0.1
+pytesseract>=0.3.13
+Pillow>=10.0.0
+
+# Later phases (uncomment when needed)
+# google-genai>=1.0.0
