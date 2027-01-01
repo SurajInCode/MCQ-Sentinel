@@ -7,6 +7,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Optional
 
+from PIL import Image, ImageTk
+
 import config
 from capture import (
     CaptureError,
@@ -17,7 +19,16 @@ from capture import (
     get_last_backend_used,
     select_region,
 )
-from core import AIResponse, GeminiMCQClient, MCQWatcher, OCRResult
+from core import (
+    AIResponse,
+    DEFAULT_MODE,
+    GeminiMCQClient,
+    MCQWatcher,
+    OCRResult,
+    PROMPT_PRESETS,
+    load_last_region,
+    save_last_region,
+)
 
 # Palette (modern dark slate theme)
 BG_WINDOW = "#111827"
@@ -34,6 +45,8 @@ RED = "#ef4444"
 BTN_BG = "#2563eb"
 BTN_STOP_BG = "#dc2626"
 BTN_NEUTRAL_BG = "#334155"
+BTN_VISION_BG = "#7c3aed"
+BTN_VISION_HOVER = "#6d28d9"
 
 
 def _classify_status(message: str) -> tuple[str, str]:
@@ -41,15 +54,17 @@ def _classify_status(message: str) -> tuple[str, str]:
     lower = message.lower()
     if "watcher stopped" in lower:
         return "Stopped", RED
+    if "sending image directly" in lower:
+        return "Asking AI (Vision)", AMBER
+    if "querying" in lower:
+        return "Asking AI", AMBER
     if "capturing" in lower:
         return "Capturing", AMBER
     if "new text detected" in lower:
         return "New MCQ Detected", ACCENT
-    if "querying" in lower:
-        return "Asking AI", AMBER
     if "text unchanged" in lower or "no text detected" in lower:
         return "No Change", FG_MUTED
-    if "answer received" in lower:
+    if "answer received" in lower or "vision answer received" in lower:
         return "Waiting", GREEN
     if "failed" in lower or "error" in lower:
         return "Error", RED
@@ -64,29 +79,52 @@ class MCQDashboard:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("MCQ-Sentinel — Auto MCQ Watcher")
-        self.root.geometry("860x660")
-        self.root.minsize(680, 480)
+        self.root.geometry("900x720")
+        self.root.minsize(720, 520)
         self.root.configure(bg=BG_WINDOW)
 
         self._session_type = detect_session_type()
-        self._region: Optional[Region] = None
         self._closing = False
         self._ai_client = GeminiMCQClient()
         self._watcher: Optional[MCQWatcher] = None
+        self._preview_photo: Optional[ImageTk.PhotoImage] = None
+        self._overlay: Optional[tk.Toplevel] = None
+        self._overlay_answer_var = tk.StringVar(value="Waiting for answer…")
+        self._overlay_status_var = tk.StringVar(value="Waiting")
+
+        saved_region = load_last_region()
+        self._region: Optional[Region] = saved_region
 
         self._interval_var = tk.StringVar(value=str(config.REFRESH_INTERVAL_SECONDS))
+        self._mode_var = tk.StringVar(value=DEFAULT_MODE)
+        model_choices = list(config.GEMINI_MODELS)
+        if self._ai_client.model not in model_choices:
+            model_choices.insert(0, self._ai_client.model)
+        self._model_choices = tuple(model_choices)
+        self._model_var = tk.StringVar(value=self._ai_client.model)
         self._dark_mode_var = tk.BooleanVar(value=config.OCR_DARK_MODE_INVERT)
-        self._region_var = tk.StringVar(value="No region selected")
+
+        if saved_region is not None:
+            sx, sy, sw, sh = saved_region
+            self._region_var = tk.StringVar(value=f"{sw}×{sh} @ ({sx}, {sy}) (saved)")
+            init_detail = "Loaded last saved region. Click '2. Start Auto-Monitor' or 'Capture Now'."
+        else:
+            self._region_var = tk.StringVar(value="No region selected")
+            init_detail = f"Select a screen region to begin · Gemini model: {self._ai_client.model}"
+
+        self._calls_var = tk.StringVar(value="Calls: 0")
         self._status_badge_var = tk.StringVar(value="Waiting")
-        self._status_detail_var = tk.StringVar(
-            value=f"Select a screen region to begin · Gemini model: {self._ai_client.model}"
-        )
+        self._status_detail_var = tk.StringVar(value=init_detail)
         self._countdown_var = tk.StringVar(value="Next: —")
         self._ocr_meta_var = tk.StringVar(value="MD5: —")
         self._ai_meta_var = tk.StringVar(value=f"Model: {self._ai_client.model}")
+        self._warning_var = tk.StringVar(value="")
 
+        self._ai_wait_started_at: Optional[float] = None
+        self._ai_timer_after_id: Optional[str] = None
         self._configure_styles()
         self._build_layout()
+        self._refresh_key_indicator()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _configure_styles(self) -> None:
@@ -99,18 +137,26 @@ class MCQDashboard:
         style.configure("TFrame", background=BG_WINDOW)
         style.configure("Panel.TFrame", background=BG_PANEL)
         style.configure("TLabel", background=BG_WINDOW, foreground=FG_PRIMARY, font=("Sans", 10))
-        style.configure("Panel.TLabel", background=BG_PANEL, foreground=FG_PRIMARY, font=("Sans", 10))
-        style.configure("Muted.TLabel", background=BG_PANEL, foreground=FG_MUTED, font=("Sans", 9))
-        style.configure(
-            "Dark.TCheckbutton",
-            background=BG_PANEL,
-            foreground=FG_PRIMARY,
-            font=("Sans", 10),
-        )
+        style.configure("Dark.TCheckbutton", background=BG_PANEL, foreground=FG_PRIMARY, font=("Sans", 9))
         style.map(
             "Dark.TCheckbutton",
             background=[("active", BG_PANEL)],
             foreground=[("active", ACCENT)],
+        )
+        style.configure(
+            "Dark.TCombobox",
+            fieldbackground=BG_TEXT,
+            background=BTN_NEUTRAL_BG,
+            foreground=FG_PRIMARY,
+            arrowcolor=FG_PRIMARY,
+            bordercolor=BORDER,
+        )
+        style.map(
+            "Dark.TCombobox",
+            fieldbackground=[("readonly", BG_TEXT)],
+            foreground=[("readonly", FG_PRIMARY)],
+            selectbackground=[("readonly", BG_TEXT)],
+            selectforeground=[("readonly", FG_PRIMARY)],
         )
         style.configure(
             "Vertical.TScrollbar",
@@ -124,19 +170,18 @@ class MCQDashboard:
 
     def _build_layout(self) -> None:
         # --- Header ---
-        header = tk.Frame(self.root, bg=BG_WINDOW, padx=16, pady=12)
+        header = tk.Frame(self.root, bg=BG_WINDOW, padx=16, pady=10)
         header.pack(fill=tk.X)
 
-        title_lbl = tk.Label(
+        tk.Label(
             header,
             text="MCQ-Sentinel",
             bg=BG_WINDOW,
             fg=FG_PRIMARY,
             font=("Sans", 15, "bold"),
-        )
-        title_lbl.pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT)
 
-        session_badge = tk.Label(
+        tk.Label(
             header,
             text=self._session_type.upper(),
             bg=BTN_NEUTRAL_BG,
@@ -144,19 +189,52 @@ class MCQDashboard:
             font=("Sans", 8, "bold"),
             padx=8,
             pady=3,
-        )
-        session_badge.pack(side=tk.LEFT, padx=(10, 0))
+        ).pack(side=tk.LEFT, padx=(10, 0))
 
-        region_lbl = tk.Label(
+        self._key_lbl = tk.Label(
+            header,
+            text="● Key",
+            bg=BG_WINDOW,
+            fg=FG_MUTED,
+            font=("Sans", 9, "bold"),
+        )
+        self._key_lbl.pack(side=tk.LEFT, padx=(12, 0))
+
+        tk.Label(
+            header,
+            textvariable=self._calls_var,
+            bg=BTN_NEUTRAL_BG,
+            fg=FG_PRIMARY,
+            font=("Monospace", 8, "bold"),
+            padx=8,
+            pady=3,
+        ).pack(side=tk.LEFT, padx=(10, 0))
+
+        self._compact_btn = tk.Button(
+            header,
+            text="Compact",
+            command=self._toggle_compact_overlay,
+            bg=BTN_NEUTRAL_BG,
+            fg=FG_PRIMARY,
+            activebackground="#475569",
+            activeforeground=FG_PRIMARY,
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            font=("Sans", 8, "bold"),
+            cursor="hand2",
+        )
+        self._compact_btn.pack(side=tk.RIGHT, padx=(10, 0))
+
+        tk.Label(
             header,
             textvariable=self._region_var,
             bg=BG_WINDOW,
             fg=FG_MUTED,
             font=("Sans", 9),
-        )
-        region_lbl.pack(side=tk.RIGHT)
+        ).pack(side=tk.RIGHT)
 
-        # --- Controls Bar ---
+        # --- Controls Bar (2 clean rows) ---
         controls = tk.Frame(
             self.root,
             bg=BG_PANEL,
@@ -167,8 +245,11 @@ class MCQDashboard:
         )
         controls.pack(fill=tk.X, padx=16)
 
+        row1 = tk.Frame(controls, bg=BG_PANEL)
+        row1.pack(fill=tk.X)
+
         self._select_btn = tk.Button(
-            controls,
+            row1,
             text="1. Select Screen Region",
             command=self._on_select_region,
             bg=BTN_NEUTRAL_BG,
@@ -176,15 +257,15 @@ class MCQDashboard:
             activebackground="#475569",
             activeforeground=FG_PRIMARY,
             relief=tk.FLAT,
-            padx=14,
-            pady=7,
+            padx=12,
+            pady=6,
             font=("Sans", 10, "bold"),
             cursor="hand2",
         )
         self._select_btn.pack(side=tk.LEFT)
 
         self._toggle_btn = tk.Button(
-            controls,
+            row1,
             text="2. Start Auto-Monitor",
             command=self._on_toggle_monitor,
             bg=BTN_BG,
@@ -192,26 +273,53 @@ class MCQDashboard:
             activebackground=ACCENT_HOVER,
             activeforeground="white",
             relief=tk.FLAT,
-            padx=14,
-            pady=7,
+            padx=12,
+            pady=6,
             font=("Sans", 10, "bold"),
             cursor="hand2",
         )
-        self._toggle_btn.pack(side=tk.LEFT, padx=(10, 18))
+        self._toggle_btn.pack(side=tk.LEFT, padx=(8, 0))
 
-        # Refresh interval control
-        interval_frame = tk.Frame(controls, bg=BG_PANEL)
-        interval_frame.pack(side=tk.LEFT)
-        tk.Label(
-            interval_frame,
-            text="Interval (s):",
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            font=("Sans", 9),
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        self._capture_now_btn = tk.Button(
+            row1,
+            text="Capture Now",
+            command=self._on_capture_now,
+            bg="#0f766e",
+            fg="white",
+            activebackground="#0d9488",
+            activeforeground="white",
+            relief=tk.FLAT,
+            padx=12,
+            pady=6,
+            font=("Sans", 9, "bold"),
+            cursor="hand2",
+        )
+        self._capture_now_btn.pack(side=tk.LEFT, padx=(8, 0))
 
+        self._vision_btn = tk.Button(
+            row1,
+            text="Send Image (Vision)",
+            command=self._on_send_image_vision,
+            bg=BTN_VISION_BG,
+            fg="white",
+            activebackground=BTN_VISION_HOVER,
+            activeforeground="white",
+            relief=tk.FLAT,
+            padx=12,
+            pady=6,
+            font=("Sans", 9, "bold"),
+            cursor="hand2",
+        )
+        self._vision_btn.pack(side=tk.RIGHT)
+
+        row2 = tk.Frame(controls, bg=BG_PANEL, pady=8)
+        row2.pack(fill=tk.X, pady=(6, 0))
+
+        tk.Label(row2, text="Interval (s):", bg=BG_PANEL, fg=FG_MUTED, font=("Sans", 9)).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
         self._interval_spin = tk.Spinbox(
-            interval_frame,
+            row2,
             from_=1,
             to=3600,
             width=5,
@@ -224,21 +332,47 @@ class MCQDashboard:
             relief=tk.FLAT,
             highlightbackground=BORDER,
             highlightthickness=1,
-            font=("Sans", 10),
+            font=("Sans", 9),
         )
         self._interval_spin.pack(side=tk.LEFT)
         self._interval_spin.bind("<Return>", lambda _e: self._on_interval_changed())
         self._interval_spin.bind("<FocusOut>", lambda _e: self._on_interval_changed())
 
-        # Dark Mode OCR toggle
-        dark_chk = ttk.Checkbutton(
-            controls,
+        tk.Label(row2, text="Mode:", bg=BG_PANEL, fg=FG_MUTED, font=("Sans", 9)).pack(
+            side=tk.LEFT, padx=(16, 6)
+        )
+        self._mode_combo = ttk.Combobox(
+            row2,
+            textvariable=self._mode_var,
+            values=list(PROMPT_PRESETS.keys()),
+            state="readonly",
+            width=10,
+            style="Dark.TCombobox",
+        )
+        self._mode_combo.pack(side=tk.LEFT)
+        self._mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_mode_changed())
+
+        tk.Label(row2, text="Model:", bg=BG_PANEL, fg=FG_MUTED, font=("Sans", 9)).pack(
+            side=tk.LEFT, padx=(16, 6)
+        )
+        self._model_combo = ttk.Combobox(
+            row2,
+            textvariable=self._model_var,
+            values=list(self._model_choices),
+            state="readonly",
+            width=21,
+            style="Dark.TCombobox",
+        )
+        self._model_combo.pack(side=tk.LEFT)
+        self._model_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_model_changed())
+
+        ttk.Checkbutton(
+            row2,
             text="Dark Mode OCR",
             variable=self._dark_mode_var,
             command=self._on_dark_mode_toggled,
             style="Dark.TCheckbutton",
-        )
-        dark_chk.pack(side=tk.RIGHT, padx=(12, 0))
+        ).pack(side=tk.RIGHT)
 
         # --- Status Bar ---
         status_bar = tk.Frame(
@@ -249,35 +383,27 @@ class MCQDashboard:
             highlightbackground=BORDER,
             highlightthickness=1,
         )
-        status_bar.pack(fill=tk.X, padx=16, pady=(8, 10))
+        status_bar.pack(fill=tk.X, padx=16, pady=(8, 8))
 
-        self._status_dot = tk.Label(
-            status_bar,
-            text="●",
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            font=("Sans", 11),
-        )
+        self._status_dot = tk.Label(status_bar, text="●", bg=BG_PANEL, fg=FG_MUTED, font=("Sans", 11))
         self._status_dot.pack(side=tk.LEFT)
 
-        self._status_badge = tk.Label(
+        tk.Label(
             status_bar,
             textvariable=self._status_badge_var,
             bg=BG_PANEL,
             fg=FG_PRIMARY,
             font=("Sans", 10, "bold"),
-        )
-        self._status_badge.pack(side=tk.LEFT, padx=(6, 12))
+        ).pack(side=tk.LEFT, padx=(6, 12))
 
-        detail_lbl = tk.Label(
+        tk.Label(
             status_bar,
             textvariable=self._status_detail_var,
             bg=BG_PANEL,
             fg=FG_MUTED,
             font=("Sans", 9),
             anchor=tk.W,
-        )
-        detail_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         self._countdown_lbl = tk.Label(
             status_bar,
@@ -299,6 +425,7 @@ class MCQDashboard:
             title="Extracted Question (OCR)",
             meta_var=self._ocr_meta_var,
             font=("Monospace", 10),
+            include_preview=True,
         )
         self._ocr_text = ocr_pane["text"]
         paned.add(ocr_pane["frame"], weight=1)
@@ -308,6 +435,7 @@ class MCQDashboard:
             title="AI Answer & Explanation",
             meta_var=self._ai_meta_var,
             font=("Sans", 11),
+            include_preview=False,
         )
         self._ai_text = ai_pane["text"]
         self._ai_text.tag_configure("answer_line", foreground=GREEN, font=("Sans", 12, "bold"))
@@ -317,11 +445,13 @@ class MCQDashboard:
 
         self._set_text(
             self._ocr_text,
-            "No text captured yet.\nClick '1. Select Screen Region' and drag over an MCQ or screen text.",
+            "No text captured yet.\n"
+            "Click '1. Select Screen Region' or 'Capture Now' to read a region.\n"
+            "If OCR ever misreads stylized/video text, click 'Send Image (Vision)' manually.",
         )
         self._set_text(
             self._ai_text,
-            "AI responses will appear here automatically whenever new question text is detected.",
+            "AI responses will appear here when new text is detected or when you trigger Vision.",
         )
 
     def _create_text_pane(
@@ -331,6 +461,7 @@ class MCQDashboard:
         title: str,
         meta_var: tk.StringVar,
         font: tuple,
+        include_preview: bool,
     ) -> dict:
         outer = tk.Frame(
             parent,
@@ -338,24 +469,34 @@ class MCQDashboard:
             highlightbackground=BORDER,
             highlightthickness=1,
         )
-        head = tk.Frame(outer, bg=BG_PANEL, padx=12, pady=7)
+        head = tk.Frame(outer, bg=BG_PANEL, padx=12, pady=6)
         head.pack(fill=tk.X)
 
-        tk.Label(
-            head,
-            text=title,
-            bg=BG_PANEL,
-            fg=ACCENT,
-            font=("Sans", 10, "bold"),
-        ).pack(side=tk.LEFT)
+        tk.Label(head, text=title, bg=BG_PANEL, fg=ACCENT, font=("Sans", 10, "bold")).pack(side=tk.LEFT)
+        tk.Label(head, textvariable=meta_var, bg=BG_PANEL, fg=FG_MUTED, font=("Sans", 9)).pack(side=tk.RIGHT)
 
-        tk.Label(
-            head,
-            textvariable=meta_var,
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            font=("Sans", 9),
-        ).pack(side=tk.RIGHT)
+        if include_preview:
+            preview_bar = tk.Frame(outer, bg="#182232", padx=10, pady=5)
+            preview_bar.pack(fill=tk.X)
+            self._preview_lbl = tk.Label(
+                preview_bar,
+                text="No crop preview yet",
+                bg=BG_TEXT,
+                fg=FG_MUTED,
+                font=("Sans", 8),
+                padx=8,
+                pady=4,
+            )
+            self._preview_lbl.pack(side=tk.LEFT)
+            self._warning_lbl = tk.Label(
+                preview_bar,
+                textvariable=self._warning_var,
+                bg="#182232",
+                fg=AMBER,
+                font=("Sans", 9, "bold"),
+                anchor=tk.W,
+            )
+            self._warning_lbl.pack(side=tk.LEFT, padx=(12, 0), fill=tk.X, expand=True)
 
         body = tk.Frame(outer, bg=BG_TEXT)
         body.pack(fill=tk.BOTH, expand=True, padx=1, pady=(0, 1))
@@ -380,7 +521,42 @@ class MCQDashboard:
         scrollbar.configure(command=text_widget.yview)
         return {"frame": outer, "text": text_widget}
 
-    def _set_text(self, widget: tk.Text, content: str, *, is_error: bool = False, is_ai: bool = False) -> None:
+    def _refresh_key_indicator(self) -> None:
+        if self._ai_client.has_api_key():
+            self._key_lbl.configure(text="● Key OK", fg=GREEN)
+        else:
+            self._key_lbl.configure(text="● No Key", fg=RED)
+
+    def _ensure_watcher(self) -> Optional[MCQWatcher]:
+        if self._region is None:
+            return None
+        interval = self._parse_interval()
+        dark_invert = self._dark_mode_var.get()
+        mode = self._mode_var.get()
+
+        if self._watcher is None:
+            self._watcher = MCQWatcher(
+                region=self._region,
+                interval=interval,
+                mode=mode,
+                ai_client=self._ai_client,
+                ocr_kwargs={"invert_dark_mode": dark_invert},
+                on_status=self._handle_status_threadsafe,
+                on_ocr=self._handle_ocr_threadsafe,
+                on_answer=self._handle_answer_threadsafe,
+                on_countdown=self._handle_countdown_threadsafe,
+                on_preview=self._handle_preview_threadsafe,
+            )
+        return self._watcher
+
+    def _set_text(
+        self,
+        widget: tk.Text,
+        content: str,
+        *,
+        is_error: bool = False,
+        is_ai: bool = False,
+    ) -> None:
         widget.configure(state=tk.NORMAL)
         widget.delete("1.0", tk.END)
         if is_ai and content:
@@ -408,11 +584,117 @@ class MCQDashboard:
         self._status_badge_var.set(badge)
         self._status_dot.configure(fg=color)
         self._status_detail_var.set(detail)
+        self._overlay_status_var.set(badge)
+
+    def _set_countdown_display(self, seconds_remaining: int) -> None:
+        if seconds_remaining < 0:
+            self._countdown_var.set("Next: —")
+            self._countdown_lbl.configure(fg=FG_MUTED)
+        elif seconds_remaining == 0:
+            self._countdown_var.set("Capturing now…")
+            self._countdown_lbl.configure(fg=AMBER)
+        else:
+            self._countdown_var.set(f"Next in {seconds_remaining}s")
+            self._countdown_lbl.configure(fg=AMBER if seconds_remaining <= 3 else ACCENT)
+
+    # --- Compact Always-on-Top Mini Answer Overlay ---
+    def _toggle_compact_overlay(self) -> None:
+        if self._overlay is not None and self._overlay.winfo_exists():
+            self._close_compact_overlay()
+            return
+
+        overlay = tk.Toplevel(self.root)
+        overlay.title("MCQ-Sentinel Overlay")
+        overlay.geometry("360x132+24+24")
+        overlay.attributes("-topmost", True)
+        overlay.configure(bg=BG_PANEL)
+        overlay.protocol("WM_DELETE_WINDOW", self._close_compact_overlay)
+
+        top = tk.Frame(overlay, bg=BG_PANEL, padx=10, pady=6)
+        top.pack(fill=tk.X)
+        tk.Label(
+            top,
+            textvariable=self._overlay_status_var,
+            bg=BG_PANEL,
+            fg=ACCENT,
+            font=("Sans", 8, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            top,
+            textvariable=self._countdown_var,
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Monospace", 8),
+        ).pack(side=tk.RIGHT)
+
+        tk.Label(
+            overlay,
+            textvariable=self._overlay_answer_var,
+            bg=BG_TEXT,
+            fg=GREEN,
+            font=("Sans", 10, "bold"),
+            wraplength=332,
+            justify=tk.LEFT,
+            anchor=tk.W,
+            padx=10,
+            pady=8,
+        ).pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 6))
+
+        btns = tk.Frame(overlay, bg=BG_PANEL, padx=8, pady=4)
+        btns.pack(fill=tk.X)
+        tk.Button(
+            btns,
+            text="Capture",
+            command=self._on_capture_now,
+            bg="#0f766e",
+            fg="white",
+            relief=tk.FLAT,
+            padx=8,
+            pady=3,
+            font=("Sans", 8, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            btns,
+            text="Vision",
+            command=self._on_send_image_vision,
+            bg=BTN_VISION_BG,
+            fg="white",
+            relief=tk.FLAT,
+            padx=8,
+            pady=3,
+            font=("Sans", 8, "bold"),
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        tk.Button(
+            btns,
+            text="Expand",
+            command=self._close_compact_overlay,
+            bg=BTN_NEUTRAL_BG,
+            fg=FG_PRIMARY,
+            relief=tk.FLAT,
+            padx=8,
+            pady=3,
+            font=("Sans", 8, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        self._overlay = overlay
+        self._compact_btn.configure(text="Hide Compact")
+        self.root.withdraw()
+
+    def _close_compact_overlay(self) -> None:
+        if self._overlay is not None:
+            try:
+                self._overlay.destroy()
+            except tk.TclError:
+                pass
+            self._overlay = None
+        self._compact_btn.configure(text="Compact")
+        if not self._closing:
+            self.root.deiconify()
+            self.root.lift()
 
     # --- UI Action Handlers ---
     def _on_select_region(self) -> None:
-        was_running = self._watcher is not None and self._watcher.is_running
-        if was_running and self._watcher is not None:
+        if self._watcher is not None and self._watcher.is_running:
             self._watcher.stop()
             self._update_toggle_button(False)
 
@@ -447,6 +729,7 @@ class MCQDashboard:
             return
 
         self._region = region
+        save_last_region(region)
         x, y, w, h = region
         self._region_var.set(f"{w}×{h} @ ({x}, {y})")
         if self._watcher is not None:
@@ -455,7 +738,7 @@ class MCQDashboard:
         self._set_status(
             "Waiting",
             GREEN,
-            f"Region selected: {w}×{h} at ({x}, {y}){backend_info}. Ready to monitor.",
+            f"Region saved: {w}×{h} at ({x}, {y}){backend_info}. Ready to monitor.",
         )
 
     def _on_toggle_monitor(self) -> None:
@@ -473,27 +756,40 @@ class MCQDashboard:
             )
             return
 
-        interval = self._parse_interval()
-        dark_invert = self._dark_mode_var.get()
-
-        if self._watcher is None:
-            self._watcher = MCQWatcher(
-                region=self._region,
-                interval=interval,
-                ai_client=self._ai_client,
-                ocr_kwargs={"invert_dark_mode": dark_invert},
-                on_status=self._handle_status_threadsafe,
-                on_ocr=self._handle_ocr_threadsafe,
-                on_answer=self._handle_answer_threadsafe,
-                on_countdown=self._handle_countdown_threadsafe,
-            )
-        else:
-            self._watcher.update_region(self._region)
-            self._watcher.update_interval(interval)
-            self._watcher.update_ocr_options(reset_hash=True, invert_dark_mode=dark_invert)
-
-        self._watcher.start()
+        watcher = self._ensure_watcher()
+        if watcher is None:
+            return
+        watcher.update_region(self._region)
+        watcher.update_interval(self._parse_interval())
+        watcher.update_mode(self._mode_var.get())
+        watcher.update_ocr_options(reset_hash=True, invert_dark_mode=self._dark_mode_var.get())
+        watcher.start()
         self._update_toggle_button(True)
+
+    def _on_capture_now(self) -> None:
+        watcher = self._ensure_watcher()
+        if watcher is None:
+            messagebox.showinfo(
+                "Select Region First",
+                "Click '1. Select Screen Region' first before capturing.",
+                parent=self.root,
+            )
+            return
+        watcher.update_ocr_options(reset_hash=False, invert_dark_mode=self._dark_mode_var.get())
+        watcher.reset_change_detection()
+        watcher.trigger_now()
+
+    def _on_send_image_vision(self) -> None:
+        watcher = self._ensure_watcher()
+        if watcher is None:
+            messagebox.showinfo(
+                "Select Region First",
+                "Click '1. Select Screen Region' first before sending an image to Gemini Vision.",
+                parent=self.root,
+            )
+            return
+        # Always capture the latest view when triggered manually from the Vision button.
+        watcher.send_image_vision(force_fresh_capture=True)
 
     def _update_toggle_button(self, running: bool) -> None:
         if running:
@@ -510,39 +806,35 @@ class MCQDashboard:
             )
             self._set_countdown_display(-1)
 
-    def _set_countdown_display(self, seconds_remaining: int) -> None:
-        if seconds_remaining < 0:
-            self._countdown_var.set("Next: —")
-            self._countdown_lbl.configure(fg=FG_MUTED)
-        elif seconds_remaining == 0:
-            self._countdown_var.set("Capturing now…")
-            self._countdown_lbl.configure(fg=AMBER)
-        else:
-            self._countdown_var.set(f"Next in {seconds_remaining}s")
-            self._countdown_lbl.configure(fg=AMBER if seconds_remaining <= 3 else ACCENT)
-
-    def _handle_countdown_threadsafe(self, seconds_remaining: int) -> None:
-        def apply() -> None:
-            if self._closing:
-                return
-            self._set_countdown_display(seconds_remaining)
-
-        self._post_ui(apply)
-
     def _on_interval_changed(self) -> None:
         interval = self._parse_interval()
         if self._watcher is not None:
             self._watcher.update_interval(interval)
 
+    def _on_mode_changed(self) -> None:
+        mode = self._mode_var.get()
+        if self._watcher is not None:
+            self._watcher.update_mode(mode)
+
+    def _on_model_changed(self) -> None:
+        model = self._model_var.get()
+        self._ai_client.set_model(model)
+        self._ai_meta_var.set(f"Model: {model}")
+        self._set_status(
+            self._status_badge_var.get(),
+            ACCENT,
+            f"Switched Gemini model to {model}.",
+        )
+
     def _on_dark_mode_toggled(self) -> None:
         invert = self._dark_mode_var.get()
         if self._watcher is not None:
             self._watcher.update_ocr_options(reset_hash=True, invert_dark_mode=invert)
-        state_lbl = "enabled" if invert else "disabled"
+        state_lbl = "enabled" if invert else "auto"
         self._set_status(
             self._status_badge_var.get(),
             ACCENT if invert else FG_MUTED,
-            f"Dark Mode OCR {state_lbl} (next capture will re-scan).",
+            f"Dark Mode OCR set to {state_lbl} (next capture will re-scan).",
         )
 
     # --- Thread-safe Watcher Callbacks (always marshaled via root.after) ---
@@ -554,18 +846,69 @@ class MCQDashboard:
         except tk.TclError:
             pass
 
+    def _start_ai_elapsed_timer(self) -> None:
+        self._stop_ai_elapsed_timer()
+        self._ai_wait_started_at = time.monotonic()
+        self._ai_meta_var.set(f"Model: {self._ai_client.model} · thinking…")
+        self._tick_ai_elapsed()
+
+    def _tick_ai_elapsed(self) -> None:
+        if self._closing or self._ai_wait_started_at is None:
+            return
+        elapsed = int(time.monotonic() - self._ai_wait_started_at)
+        self._countdown_var.set(f"AI: {elapsed}s")
+        self._countdown_lbl.configure(fg=AMBER)
+        try:
+            self._ai_timer_after_id = self.root.after(1000, self._tick_ai_elapsed)
+        except tk.TclError:
+            self._ai_timer_after_id = None
+
+    def _stop_ai_elapsed_timer(self) -> None:
+        self._ai_wait_started_at = None
+        if self._ai_timer_after_id is not None:
+            try:
+                self.root.after_cancel(self._ai_timer_after_id)
+            except tk.TclError:
+                pass
+            self._ai_timer_after_id = None
+
     def _handle_status_threadsafe(self, message: str) -> None:
         def apply() -> None:
             if self._closing:
                 return
             badge, color = _classify_status(message)
+            lower = message.lower()
             backend = get_last_backend_used()
-            detail = f"{message}  [{backend}]" if backend and "captur" in message.lower() else message
+            detail = f"{message}  [{backend}]" if backend and "captur" in lower else message
             self._set_status(badge, color, detail)
-            if "new text detected" in message.lower():
-                self._set_status("Asking AI", AMBER, message)
-            elif "watcher stopped" in message.lower():
+            self._calls_var.set(f"Calls: {self._ai_client.call_count}")
+            self._refresh_key_indicator()
+            if badge in {"Asking AI", "Asking AI (Vision)"}:
+                self._start_ai_elapsed_timer()
+            elif "answer received" in lower or "ai error:" in lower or "watcher stopped" in lower:
+                self._stop_ai_elapsed_timer()
+            if "watcher stopped" in lower:
                 self._update_toggle_button(False)
+
+        self._post_ui(apply)
+
+    def _handle_countdown_threadsafe(self, seconds_remaining: int) -> None:
+        def apply() -> None:
+            if self._closing:
+                return
+            self._set_countdown_display(seconds_remaining)
+
+        self._post_ui(apply)
+
+    def _handle_preview_threadsafe(self, image: Image.Image, warning: Optional[str]) -> None:
+        def apply() -> None:
+            if self._closing:
+                return
+            thumb = image.copy()
+            thumb.thumbnail((160, 52), Image.Resampling.BILINEAR)
+            self._preview_photo = ImageTk.PhotoImage(thumb, master=self.root)
+            self._preview_lbl.configure(image=self._preview_photo, text="", padx=0, pady=0)
+            self._warning_var.set(f"⚠ {warning}" if warning else "")
 
         self._post_ui(apply)
 
@@ -582,25 +925,34 @@ class MCQDashboard:
 
         self._post_ui(apply)
 
-    def _handle_answer_threadsafe(self, response: AIResponse, _result: OCRResult) -> None:
+    def _handle_answer_threadsafe(self, response: AIResponse, _result: Optional[OCRResult]) -> None:
         def apply() -> None:
             if self._closing:
                 return
-            self._ai_meta_var.set(f"Model: {response.model}")
+            src_tag = "Vision" if response.used_vision else "OCR"
+            fb_tag = " · fallback" if response.fallback_used else ""
+            self._ai_meta_var.set(f"Model: {response.model}{fb_tag} · {response.mode} · {src_tag}")
+            self._calls_var.set(f"Calls: {self._ai_client.call_count}")
             if response.ok:
                 self._set_text(self._ai_text, response.answer, is_ai=True, is_error=False)
+                first_line = response.answer.splitlines()[0] if response.answer else ""
+                self._overlay_answer_var.set(first_line or "Answer received.")
             else:
-                self._set_text(
-                    self._ai_text,
-                    response.error or "Unknown AI error.",
-                    is_ai=True,
-                    is_error=True,
-                )
+                err_text = response.error or "Unknown AI error."
+                self._set_text(self._ai_text, err_text, is_ai=True, is_error=True)
+                self._overlay_answer_var.set(f"Error: {err_text[:90]}")
 
         self._post_ui(apply)
 
     def _on_close(self) -> None:
         self._closing = True
+        self._stop_ai_elapsed_timer()
+        if self._overlay is not None:
+            try:
+                self._overlay.destroy()
+            except tk.TclError:
+                pass
+            self._overlay = None
         if self._watcher is not None:
             self._watcher.stop(timeout=2.0)
         close_capture_session()

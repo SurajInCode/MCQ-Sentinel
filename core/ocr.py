@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import re
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageStat
 
 import config
 
@@ -125,10 +126,50 @@ def _maybe_save_debug_images(raw: Image.Image, processed: Image.Image) -> None:
         pass
 
 
+def compute_image_hash(image: Image.Image) -> str:
+    """Return a fast MD5 digest of a small grayscale snapshot for pre-OCR gating."""
+    thumb = image.convert("L")
+    if thumb.width > 320 or thumb.height > 180:
+        thumb.thumbnail((320, 180), Image.Resampling.BILINEAR)
+    header = f"{image.width}x{image.height}:".encode("ascii")
+    return hashlib.md5(header + thumb.tobytes(), usedforsecurity=False).hexdigest()
+
+
+def inspect_crop_quality(image: Image.Image) -> Optional[str]:
+    """Return a short warning if a captured crop looks blank, tiny, or low-contrast."""
+    w, h = image.size
+    if w < 40 or h < 20:
+        return f"Tiny region ({w}×{h}) — select a larger box for better OCR."
+    gray = image.convert("L")
+    stat = ImageStat.Stat(gray)
+    lo, hi = stat.extrema[0]
+    stddev = stat.stddev[0]
+    if hi == 0 and lo == 0:
+        return "Captured region is pure black (check DRM or capture permissions)."
+    if stddev < 3.5:
+        return "Captured region looks blank or solid color."
+    if (hi - lo) < 25:
+        return "Low contrast region — OCR may struggle (try Send Image)."
+    return None
+
+
 def compute_text_hash(text: str) -> str:
     """Return the MD5 hex digest of whitespace-normalized text."""
     normalized = " ".join(text.split())
     return hashlib.md5(normalized.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+def text_similarity(a: str, b: str) -> float:
+    """Return normalized similarity ratio `[0.0, 1.0]` between two text snippets."""
+    na = " ".join(a.split()).lower()
+    nb = " ".join(b.split()).lower()
+    if not na and not nb:
+        return 1.0
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
 
 
 def extract_text(
@@ -203,14 +244,32 @@ def extract_mcq_text(
 
 
 class ChangeDetector:
-    """Tracks the previous text MD5 hash to detect screen content changes."""
+    """Tracks image and text state to skip redundant OCR and jittery AI calls."""
 
-    def __init__(self) -> None:
+    def __init__(self, similarity_threshold: Optional[float] = None) -> None:
         self._last_hash: Optional[str] = None
+        self._last_text: Optional[str] = None
+        self._last_image_hash: Optional[str] = None
+        self._similarity_threshold = (
+            config.OCR_SIMILARITY_THRESHOLD
+            if similarity_threshold is None
+            else float(similarity_threshold)
+        )
 
     @property
     def last_hash(self) -> Optional[str]:
         return self._last_hash
+
+    @property
+    def last_image_hash(self) -> Optional[str]:
+        return self._last_image_hash
+
+    def has_image_changed(self, image_hash: str) -> bool:
+        """Return True if the captured region pixels changed since the last tick."""
+        if self._last_image_hash == image_hash:
+            return False
+        self._last_image_hash = image_hash
+        return True
 
     def has_changed(self, text_hash: str) -> bool:
         """Return True if `text_hash` differs from the last seen hash."""
@@ -219,6 +278,33 @@ class ChangeDetector:
         self._last_hash = text_hash
         return True
 
+    def has_text_changed(
+        self,
+        text: str,
+        text_hash: str,
+        similarity_threshold: Optional[float] = None,
+    ) -> Tuple[bool, float]:
+        """Check exact MD5 and fuzzy similarity to avoid duplicate AI calls on jitter."""
+        if self._last_hash == text_hash:
+            return False, 1.0
+        threshold = (
+            self._similarity_threshold
+            if similarity_threshold is None
+            else float(similarity_threshold)
+        )
+        if self._last_text is not None and 0.0 < threshold < 1.0:
+            ratio = text_similarity(self._last_text, text)
+            if ratio >= threshold:
+                return False, ratio
+            self._last_hash = text_hash
+            self._last_text = text
+            return True, ratio
+        self._last_hash = text_hash
+        self._last_text = text
+        return True, 0.0
+
     def reset(self) -> None:
-        """Clear stored hash state."""
+        """Clear stored image and text hash state."""
         self._last_hash = None
+        self._last_text = None
+        self._last_image_hash = None

@@ -67,8 +67,25 @@ def _get_float(name: str, default: float) -> float:
 
 # --- API / General settings (env var placeholders) ---
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+# Ordered by expected reasoning/answer accuracy (strongest first).
+GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-4-helium",
+    "gemini-helium",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+)
 GEMINI_TIMEOUT_SECONDS: int = _get_int("GEMINI_TIMEOUT_SECONDS", 30)
+GEMINI_FALLBACK_MODEL: str = (
+    os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
+    or "gemini-3.5-flash-lite"
+)
+GEMINI_FALLBACK_TIMEOUT_SECONDS: int = max(
+    5, _get_int("GEMINI_FALLBACK_TIMEOUT_SECONDS", 35)
+)
+GEMINI_MAX_RETRIES: int = max(0, _get_int("GEMINI_MAX_RETRIES", 1))
+GEMINI_RETRY_BACKOFF_SECONDS: float = max(0.2, _get_float("GEMINI_RETRY_BACKOFF_SECONDS", 1.5))
 REFRESH_INTERVAL_SECONDS: int = _get_int("MCQ_REFRESH_INTERVAL", 30)
 
 # --- Tesseract / OCR settings ---
@@ -80,6 +97,7 @@ OCR_DARK_MODE_INVERT: bool = _get_bool("OCR_DARK_MODE_INVERT", False)
 OCR_AUTO_DARK_MODE: bool = _get_bool("OCR_AUTO_DARK_MODE", True)
 OCR_UPSCALE_FACTOR: float = _get_float("OCR_UPSCALE_FACTOR", 2.0)
 OCR_BORDER_PADDING: int = _get_int("OCR_BORDER_PADDING", 24)
+OCR_SIMILARITY_THRESHOLD: float = _get_float("OCR_SIMILARITY_THRESHOLD", 0.92)
 OCR_DEBUG_SAVE: bool = _get_bool("OCR_DEBUG_SAVE", False)
 
 # --- Capture settings ---
@@ -89,6 +107,10 @@ CAPTURE_TIMEOUT_SECONDS: int = _get_int("CAPTURE_TIMEOUT_SECONDS", 15)
 SCREENCAST_TOKEN_PATH: str = os.getenv(
     "SCREENCAST_TOKEN_PATH",
     os.path.expanduser("~/.config/auto-mcq-watcher/screencast_token"),
+)
+STATE_FILE_PATH: str = os.getenv(
+    "MCQ_STATE_PATH",
+    os.path.expanduser("~/.config/auto-mcq-watcher/state.json"),
 )
 
 
