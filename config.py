@@ -7,6 +7,35 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+ENV_FILE = BASE_DIR / ".env"
+
+
+def _load_dotenv(path: Path = ENV_FILE) -> None:
+    """Load simple KEY=VALUE pairs from `.env` without overriding existing env vars."""
+    if not path.is_file():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                value = value[1:-1]
+            if key:
+                os.environ.setdefault(key, value)
+    except OSError:
+        pass
+
+
+_load_dotenv()
 
 
 def _get_bool(name: str, default: bool) -> bool:
@@ -38,6 +67,8 @@ def _get_float(name: str, default: float) -> float:
 
 # --- API / General settings (env var placeholders) ---
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+GEMINI_TIMEOUT_SECONDS: int = _get_int("GEMINI_TIMEOUT_SECONDS", 30)
 REFRESH_INTERVAL_SECONDS: int = _get_int("MCQ_REFRESH_INTERVAL", 30)
 
 # --- Tesseract / OCR settings ---
